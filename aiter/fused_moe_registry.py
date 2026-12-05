@@ -39,25 +39,10 @@ class FusedMoeRequest:
     gate_mode: Any = None
     q_dtype_a: torch.dtype | None = None
     q_dtype_w: torch.dtype | None = None
-    w1_global_scale: torch.Tensor | None = None
-    w2_global_scale: torch.Tensor | None = None
 
 
 FusedMoeImpl = Callable[[FusedMoeRequest, str], torch.Tensor]
-
-
-@dataclass(frozen=True)
-class ResolvedFusedMoeImpl:
-    """An implementation together with the tuned configuration it was resolved for."""
-
-    implementation: FusedMoeImpl
-    config: str
-
-    def __call__(self, request: FusedMoeRequest) -> torch.Tensor:
-        return self.implementation(request, self.config)
-
-
-BoundFusedMoeImpl = Callable[[FusedMoeRequest], torch.Tensor] | ResolvedFusedMoeImpl
+BoundFusedMoeImpl = Callable[[FusedMoeRequest], torch.Tensor]
 _IMPLEMENTATIONS: dict[str, FusedMoeImpl | str] = {}
 
 _KERNEL_NAME_PREFIX = "impl__"
@@ -107,4 +92,4 @@ def resolve_fused_moe_impl(kernel_name: str) -> BoundFusedMoeImpl | None:
                 f"Failed to load fused MoE implementation {name!r}: {error}"
             ) from error
 
-    return ResolvedFusedMoeImpl(implementation, config)
+    return lambda request: implementation(request, config)

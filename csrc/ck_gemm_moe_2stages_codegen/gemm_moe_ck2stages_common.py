@@ -380,11 +380,8 @@ def get_gemm1_kernels_list(
     MulRoutedWeight: bool,
     preshuffle: bool = False,
     splitk: bool = False,
-    arch: str | None = None,
 ) -> list:
-    # arch overrides get_gfx(), which is only the last GPU_ARCHS entry.
-    if arch is None:
-        arch = get_gfx()
+    arch = get_gfx()
     if (
         Adtype in bit16_list
         and Bdtype in bit16_list
@@ -461,11 +458,8 @@ def get_gemm2_kernels_list(
     QuantType: str,
     MulRoutedWeight: bool,
     preshuffle: bool = False,
-    arch: str | None = None,
 ) -> list:
-    # See get_gemm1_kernels_list.
-    if arch is None:
-        arch = get_gfx()
+    arch = get_gfx()
 
     if (
         Adtype in bit16_list

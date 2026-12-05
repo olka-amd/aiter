@@ -30,6 +30,8 @@ _fused_gemm_a8w8_blockscale_split_cat_repr = make_kernel_repr(
 @triton.heuristics(
     {
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
+        "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
+        * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
 @triton.jit(repr=_fused_gemm_a8w8_blockscale_split_cat_repr)
@@ -82,6 +84,7 @@ def _fused_gemm_a8w8_blockscale_split_cat(
     NUM_KSPLIT: tl.constexpr,
     SPLITK_BLOCK_SIZE: tl.constexpr,
     EVEN_K: tl.constexpr,
+    GRID_MN: tl.constexpr,
     cache_modifier: tl.constexpr,
 ):
     tl.assume(stride_a_m > 0)
@@ -111,8 +114,7 @@ def _fused_gemm_a8w8_blockscale_split_cat(
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
 
     if NUM_KSPLIT == 1:
-        grid_mn = num_pid_m * num_pid_n
-        remap_xcd(pid, grid_mn)
+        remap_xcd(pid, GRID_MN)
         pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
     else:
         pid_m = pid // num_pid_n
@@ -155,9 +157,7 @@ def _fused_gemm_a8w8_blockscale_split_cat(
         acc_dtype = tl.float32 if c1_ptr.type.element_ty != tl.int8 else tl.int32
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
 
-        # The last split can run past K, so stop at the last K block
-        k_end = tl.minimum((pid_k + 1) * num_k_iter, tl.cdiv(K, BLOCK_SIZE_K))
-        for k in range(pid_k * num_k_iter, k_end):
+        for k in range(pid_k * num_k_iter, (pid_k + 1) * num_k_iter):
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
             if EVEN_K:
@@ -280,6 +280,8 @@ _fused_gemm_a8w8_blockscale_preshuffle_split_cat_repr = make_kernel_repr(
 @triton.heuristics(
     {
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
+        "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
+        * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
 @triton.jit(repr=_fused_gemm_a8w8_blockscale_preshuffle_split_cat_repr)
@@ -332,6 +334,7 @@ def _fused_gemm_a8w8_blockscale_preshuffle_split_cat(
     NUM_KSPLIT: tl.constexpr,
     SPLITK_BLOCK_SIZE: tl.constexpr,
     EVEN_K: tl.constexpr,
+    GRID_MN: tl.constexpr,
     cache_modifier: tl.constexpr,
 ):
     tl.assume(stride_a_m > 0)
@@ -361,8 +364,7 @@ def _fused_gemm_a8w8_blockscale_preshuffle_split_cat(
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
 
     if NUM_KSPLIT == 1:
-        grid_mn = num_pid_m * num_pid_n
-        remap_xcd(pid, grid_mn)
+        remap_xcd(pid, GRID_MN)
         pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
     else:
         pid_m = pid // num_pid_n
@@ -409,9 +411,7 @@ def _fused_gemm_a8w8_blockscale_preshuffle_split_cat(
         acc_dtype = tl.float32 if c1_ptr.type.element_ty != tl.int8 else tl.int32
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
 
-        # The last split can run past K, so stop at the last K block
-        k_end = tl.minimum((pid_k + 1) * num_k_iter, tl.cdiv(K, BLOCK_SIZE_K))
-        for k in range(pid_k * num_k_iter, k_end):
+        for k in range(pid_k * num_k_iter, (pid_k + 1) * num_k_iter):
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
             if EVEN_K:

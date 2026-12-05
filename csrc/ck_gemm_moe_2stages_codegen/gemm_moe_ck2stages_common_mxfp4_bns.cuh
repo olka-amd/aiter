@@ -21,8 +21,7 @@ template <typename A0DataType,
           bool Nswizzle,
           bool PerTensorQuant,
           bool MulRoutedWeight,
-          int ActOP,
-          bool RuntimeSwigluLimit>
+          int ActOP>
 void ck_moe_stage1_gemm(const hipStream_t& stream,
                         int tokens,
                         int sorted_size,
@@ -40,8 +39,7 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                         std::optional<void*> w1_scale, // [e, 1, n], gate(up) scale
                         std::optional<void*> a1_scale, // [m, 1], token scale
                         std::optional<int> splitk,     // splitk
-                        std::optional<bool> nt,
-                        [[maybe_unused]] float swiglu_limit)
+                        std::optional<bool> nt)
 {
     // ~~~~~~~~~~~~~~~~~~~~~~~~following start with ck things
     using A1DataType                            = E8M0;
@@ -181,27 +179,24 @@ void ck_moe_stage1_gemm(const hipStream_t& stream,
                                      Nswizzle,                                \
                                      PerTensorQuant,                          \
                                      MulRoutedWeight,                         \
-                                     ActOP,                                   \
-                                     AITER_CK_MOE_RUNTIME_SWIGLU_LIMIT>(      \
-        const hipStream_t& stream,                                            \
-        int tokens,                                                           \
-        int sorted_size,                                                      \
-        int N,                                                                \
-        int K,                                                                \
-        int topk,                                                             \
-        void*& hidden_states,                                                 \
-        void*& w1,                                                            \
-        void*& w2,                                                            \
-        void*& sorted_token_ids,                                              \
-        void*& sorted_expert_ids,                                             \
-        void*& sorted_weights,                                                \
-        void*& num_valid_ids,                                                 \
-        void*& out,                                                           \
-        std::optional<void*> w1_scale,                                        \
-        std::optional<void*> a1_scale,                                        \
-        std::optional<int> splitk,                                            \
-        std::optional<bool> nt,                                               \
-        [[maybe_unused]] float swiglu_limit);
+                                     ActOP>(const hipStream_t& stream,        \
+                                            int tokens,                       \
+                                            int sorted_size,                  \
+                                            int N,                            \
+                                            int K,                            \
+                                            int topk,                         \
+                                            void*& hidden_states,             \
+                                            void*& w1,                        \
+                                            void*& w2,                        \
+                                            void*& sorted_token_ids,          \
+                                            void*& sorted_expert_ids,         \
+                                            void*& sorted_weights,            \
+                                            void*& num_valid_ids,             \
+                                            void*& out,                       \
+                                            std::optional<void*> w1_scale,    \
+                                            std::optional<void*> a1_scale,    \
+                                            std::optional<int> splitk,        \
+                                            std::optional<bool> nt);
 
 template <typename A0DataType,
           typename B0DataType,
@@ -236,8 +231,7 @@ void ck_moe_stage2_gemm(const hipStream_t& stream,
                         std::optional<void*> w2_scale, // [e, 1, n], gate(up) scale
                         std::optional<void*> a2_scale, // [max_num_tokens_padded, 1], token scale
                         std::optional<int> splitk,     // splitk
-                        std::optional<bool> nt,
-                        [[maybe_unused]] float swiglu_limit)
+                        std::optional<bool> nt)
 {
     // ~~~~~~~~~~~~~~~~~~~~~~~~following start with ck things
     using A1DataType                            = E8M0;
@@ -376,4 +370,4 @@ void ck_moe_stage2_gemm(const hipStream_t& stream,
         std::optional<void *> w2_scale,                                                                                                                              \
         std::optional<void *> a2_scale,                                                                                                                              \
         std::optional<int>   splitk,                                                                                                                                 \
-        std::optional<bool> nt, [[maybe_unused]] float swiglu_limit);
+        std::optional<bool>  nt);

@@ -9,8 +9,7 @@ import functools
 
 import torch
 
-from aiter.ops.flydsl.aot_launch import aot_factory
-from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from aiter.utility.graph_alloc import persistent_alloc
 
 _compile_gemm_a16w16 = None
 _run_compiled = None
@@ -76,7 +75,6 @@ _CFG_KEYS = (
 )
 
 
-@aot_factory("gemm_a16w16_gfx1250")
 @functools.lru_cache(maxsize=1024)
 def _cached_launcher(*cfg):
     return _compile_gemm_a16w16(**dict(zip(_CFG_KEYS, cfg)))
@@ -85,7 +83,7 @@ def _cached_launcher(*cfg):
 _SPLIT_K_MAX_TILES = 4096
 
 
-@capture_scoped_cache
+@functools.cache
 def _split_k_counters(device, stream):
     with persistent_alloc(torch.device(device)):
         return torch.zeros(_SPLIT_K_MAX_TILES, dtype=torch.int32, device=device)
@@ -163,7 +161,7 @@ def gemm_a16w16(
     else:
         ws = y_buf
 
-    launch_fn = _cached_launcher.lazy(
+    launch_fn = _cached_launcher(
         N,
         K,
         tile_m,

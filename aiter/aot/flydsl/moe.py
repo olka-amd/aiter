@@ -62,7 +62,6 @@ import sys
 import time
 import zlib
 from collections import Counter
-from collections.abc import Callable
 from contextlib import contextmanager
 from unittest import mock
 
@@ -73,13 +72,10 @@ from aiter.aot.flydsl.common import (
     collect_aot_jobs,
     cu_num_to_arch,
     dedupe_jobs,
-    fail_build_on_missing_target_feature,
     get_max_workers,
-    is_strict_identity,
     replay_env,
     resolve_target_arch,
     run_jobs_parallel,
-    shared_worker_slots,
     worker_waves,
 )
 from aiter.aot.flydsl.replay import requested_kernels
@@ -93,11 +89,6 @@ DEFAULT_CSVS = [
     AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
     AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE,
 ]
-# The runtime serves the shapes of this table with its rows only under the switch
-# (get_2stage_cfgs). The test of _flydsl_stage2_fp8_enabled, without importing
-# aiter.ops.flydsl in this process.
-if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1":
-    DEFAULT_CSVS.append(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)
 MOE_AOT_ARCH_DEFAULT = "gfx950"
 
 _ROW_FIELDS = (
@@ -158,11 +149,9 @@ def _is_grouped(row: dict) -> bool:
 def _reaches_flydsl(row: dict) -> bool:
     kernel1 = (row.get("kernelName1") or "").strip()
     kernel2 = (row.get("kernelName2") or "").strip()
-    # A cktile stage1 finishes with a FlyDSL activation epilogue. An impl__
-    # row is a whole-graph backend (fused_moe_gfx942) that launches FlyDSL
-    # kernels itself, so its name does not start with flydsl_.
+    # A cktile stage1 finishes with a FlyDSL activation epilogue.
     return (
-        kernel1.startswith(("flydsl_", "cktile_", "impl__flydsl_"))
+        kernel1.startswith(("flydsl_", "cktile_"))
         or kernel2.startswith("flydsl_")
         or _is_grouped(row)
     )
@@ -465,33 +454,16 @@ def _replay(job: dict) -> None:
         linear_beta=job["linear_beta"],
         quant_dtype_a=_dtype(job["q_dtype_a"]),
     )
-    if _is_grouped(job):
-        # Replay above skips the post-GEMM2 RMSNorm
-        from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import (
-            preload_rmsnorm_gfx1250,
-        )
-
-        preload_rmsnorm_gfx1250(_int(job["model_dim"]), row_map=True)
 
 
 @contextmanager
 def _without_device_queries():
     """Host queries whose C++ side reads the live device; their answers only
-    size buffers of HIP kernels the replay never launches. The stage2 scratch
-    cache queries the stream, and would keep FakeTensors across replays."""
-    import torch
-
+    size buffers of HIP kernels the replay never launches."""
     import aiter
-    from aiter import fused_moe
 
-    def stage2_scratch(_slot, shape, dtype, device):
-        return torch.empty(shape, dtype=dtype, device=device)
-
-    with (
-        mock.patch.object(
-            aiter, "moe_sorting_opus_get_workspace_size", lambda *_a, **_k: 0
-        ),
-        mock.patch.object(fused_moe, "_stage2_scratch", stage2_scratch),
+    with mock.patch.object(
+        aiter, "moe_sorting_opus_get_workspace_size", lambda *_a, **_k: 0
     ):
         yield
 
@@ -705,17 +677,10 @@ def _replay_arch(jobs: list[dict], arch: str) -> int:
     return failed + probes_failed
 
 
-def run(
-    csv_paths: list[str],
-    *,
-    edges: bool = True,
-    check: bool = False,
-    prepared: Callable[[], None] | None = None,
-) -> int:
+def run(csv_paths: list[str], *, edges: bool = True, check: bool = False) -> int:
     """Replay every FlyDSL row of ``csv_paths`` whose arch ``GPU_ARCHS`` names
     (every row when it names none), one process per arch. Returns the number of
-    archs whose replay failed. ``prepared`` is called once the C++ modules the
-    replays import are built, before the first replay starts."""
+    archs whose replay failed."""
     jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
     targets = aot_target_archs()
     available = [job_arch(job) for job in jobs]
@@ -727,12 +692,6 @@ def run(
     for job in jobs:
         target = resolve_target_arch(job_arch(job), targets)
         if target is None:
-            skipped[job_arch(job)] += 1
-            continue
-        # gfx1250-strict disables F4 WMMA (A0 errata); the fp4 mxfp4 rows are
-        # hollow on strict (fp8-activation a8w4 rows share the kernel name but
-        # are fine), so key on q_dtype_a. A0 falls back to runtime JIT.
-        if is_strict_identity(target) and _FP4 in str(job.get("q_dtype_a") or ""):
             skipped[job_arch(job)] += 1
             continue
         if targets and target != job_arch(job):
@@ -773,24 +732,19 @@ def run(
             )
         command = [sys.executable, "-c", prepare]
         subprocess.run(command, env=replay_env(arch), check=True)
-    if prepared is not None:
-        prepared()
     failed = 0
-    # The archs' pools share the budget worker by worker, so that an arch that
-    # finishes leaves its workers to the others.
-    with shared_worker_slots(workers):
-        for wave in worker_waves(workers, jobs_per_arch):
-            replays = []
-            for arch, share in wave.items():
-                command = [sys.executable, "-m", "aiter.aot.flydsl.moe"]
-                command += ["--arch", arch, "--csv"]
-                command += csv_paths
-                if not edges:
-                    command.append("--row-tokens-only")
-                if check:
-                    command.append("--check")
-                replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
-            failed += sum(replay.wait() != 0 for replay in replays)
+    for wave in worker_waves(workers, jobs_per_arch):
+        replays = []
+        for arch, share in wave.items():
+            command = [sys.executable, "-m", "aiter.aot.flydsl.moe", "--arch", arch]
+            command += ["--csv"]
+            command += csv_paths
+            if not edges:
+                command.append("--row-tokens-only")
+            if check:
+                command.append("--check")
+            replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
+        failed += sum(replay.wait() != 0 for replay in replays)
     return failed
 
 
@@ -836,11 +790,6 @@ def main():
         for job in jobs:
             if resolve_target_arch(job_arch(job), {args.arch}) != args.arch:
                 continue
-            # gfx1250-strict disables F4 WMMA (A0 errata): mxfp4 rows hollow.
-            if is_strict_identity(args.arch) and _FP4 in str(
-                job.get("q_dtype_a") or ""
-            ):
-                continue
             if job_arch(job) != args.arch:
                 job = {**job, "gfx": args.arch}
             kept.append(job)
@@ -859,8 +808,7 @@ def main():
     print("=" * 72, flush=True)
 
     total_t0 = time.time()
-    with fail_build_on_missing_target_feature():
-        failed_archs = run(csv_paths, edges=edges, check=args.check)
+    failed_archs = run(csv_paths, edges=edges, check=args.check)
     print(f"\n  Total time:   {time.time() - total_t0:.1f}s")
     if failed_archs:
         print("Some replays failed. Check output above for details.")

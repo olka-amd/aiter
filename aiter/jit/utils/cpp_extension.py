@@ -1058,24 +1058,6 @@ def CUDAExtension(name, sources, *args, **kwargs):
     return setuptools.Extension(name, sources, *args, **kwargs)
 
 
-def _rocm_include_paths() -> list[str]:
-    rocm_include = _join_rocm_home("include")
-    roots = [rocm_include]
-    # Pip installs may resolve ROCM_HOME to the runtime-only SDK tree.
-    devel_include = _find_rocm_devel_include()
-    if devel_include is not None and devel_include != rocm_include:
-        roots.append(devel_include)
-
-    paths = []
-    for root in roots:
-        paths.append(root)
-        # Newer hipCUB and rocThrust require libhipcxx from include/hipccl.
-        hipccl = os.path.join(root, "hipccl")
-        if os.path.isdir(hipccl):
-            paths.append(hipccl)
-    return paths
-
-
 def include_paths(cuda: bool = False) -> list[str]:
     """
     Get the include paths required to build a C++ or CUDA extension.
@@ -1101,8 +1083,14 @@ def include_paths(cuda: bool = False) -> list[str]:
     ]
     if cuda and IS_HIP_EXTENSION:
         paths.append(os.path.join(lib_include, "THH"))
-        paths.extend(_rocm_include_paths())
-
+        rocm_include = _join_rocm_home("include")
+        paths.append(rocm_include)
+        # ROCM_HOME may point at the runtime-only `_rocm_sdk_core` tree, which
+        # lacks the dev headers (thrust, hipcub, ...) that torch's headers pull
+        # in. Add the `_rocm_sdk_devel` include tree so they resolve.
+        devel_include = _find_rocm_devel_include()
+        if devel_include is not None and devel_include != rocm_include:
+            paths.append(devel_include)
     return paths
 
 
@@ -1905,9 +1893,7 @@ def _write_ninja_file_to_build_library(
             os.path.join(TORCH_INCLUDE_ROOT, "THC"),
         ]
         system_includes += include_paths(with_cuda)
-        system_includes = list(dict.fromkeys(system_includes))
-    elif with_cuda and IS_HIP_EXTENSION:
-        system_includes = _rocm_include_paths()
+        system_includes = list(set(system_includes))
 
     common_cflags = []
     if is_python_module:

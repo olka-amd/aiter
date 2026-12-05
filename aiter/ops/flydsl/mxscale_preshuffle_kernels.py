@@ -24,13 +24,7 @@ from __future__ import annotations
 
 import functools
 
-import flydsl.compiler as flyc
-import flydsl.expr as fx
 import torch
-
-from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
-
-from .aot_cache import FlyDSLAotCache
 
 # gemm_a8w8_mxfp8_bpreshuffle's gfx950 scales per w_scale block (row-major 1x32
 # x_scale; 1x32 or 32x32 w_scale), defined next to its tune pipelines;
@@ -46,6 +40,8 @@ _GFX950_CUS_PER_XCD = 32
 
 @functools.cache
 def _gemm_exe(fused):
+    import flydsl.compiler as flyc
+
     from .kernels.gemm.mxscale_preshuffle import launch_gemm, launch_gemm_fused
 
     launcher = launch_gemm_fused if fused else launch_gemm
@@ -54,6 +50,8 @@ def _gemm_exe(fused):
 
 @functools.cache
 def _reduce_exe():
+    import flydsl.compiler as flyc
+
     from .kernels.gemm.mxscale_preshuffle import launch_splitk_reduce
     from .kernels.kernels_common import set_slp_vectorize_once_used
 
@@ -62,139 +60,7 @@ def _reduce_exe():
     return set_slp_vectorize_once_used(flyc.jit(launch_splitk_reduce.func), False)
 
 
-# One cache per launcher: the plain and the fused GEMM ABIs and the reduction.
-_GEMM_AOT_CACHE = FlyDSLAotCache("mxscale_preshuffle_gemm")
-_GEMM_FUSED_AOT_CACHE = FlyDSLAotCache("mxscale_preshuffle_gemm_fused")
-_REDUCE_AOT_CACHE = FlyDSLAotCache("mxscale_preshuffle_splitk_reduce")
-
-
-@functools.cache
-def _bound_gemm_exe(fused: bool, constexprs: tuple):
-    """``_gemm_exe(fused)`` with its Constexpr tail bound.
-
-    The bound launcher takes only the runtime arguments, which is all an
-    exported launcher can take. The call inlines while tracing, and the
-    launcher keeps ``_gemm_exe``'s compile hints, so it compiles the same kernel.
-    """
-    exe = _gemm_exe(fused)
-    if fused:
-
-        @flyc.jit
-        def launch(
-            arg_c: fx.Pointer,
-            arg_a: fx.Pointer,
-            arg_b: fx.Pointer,
-            arg_scale_a: fx.Pointer,
-            arg_scale_b: fx.Pointer,
-            arg_out: fx.Pointer,
-            arg_semaphore: fx.Pointer,
-            i32_m: fx.Int32,
-            i32_n: fx.Int32,
-            stream: fx.Stream,
-        ):
-            exe(
-                arg_c,
-                arg_a,
-                arg_b,
-                arg_scale_a,
-                arg_scale_b,
-                arg_out,
-                arg_semaphore,
-                i32_m,
-                i32_n,
-                stream,
-                *constexprs,
-            )
-
-    else:
-
-        @flyc.jit
-        def launch(
-            arg_c: fx.Pointer,
-            arg_a: fx.Pointer,
-            arg_b: fx.Pointer,
-            arg_scale_a: fx.Pointer,
-            arg_scale_b: fx.Pointer,
-            i32_m: fx.Int32,
-            i32_n: fx.Int32,
-            stream: fx.Stream,
-        ):
-            exe(
-                arg_c,
-                arg_a,
-                arg_b,
-                arg_scale_a,
-                arg_scale_b,
-                i32_m,
-                i32_n,
-                stream,
-                *constexprs,
-            )
-
-    launch.compile_hints.update(exe.compile_hints)
-    return launch
-
-
-@functools.cache
-def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
-    """``_reduce_exe()`` with its Constexprs bound; see ``_bound_gemm_exe``."""
-    exe = _reduce_exe()
-
-    @flyc.jit
-    def launch(
-        arg_tmp: fx.Pointer,
-        arg_out: fx.Pointer,
-        n_out_dw: fx.Int32,
-        slab_stride_dw: fx.Int32,
-        row_dw: fx.Int32,
-        ldc_dw: fx.Int32,
-        stream: fx.Stream,
-    ):
-        exe(
-            arg_tmp,
-            arg_out,
-            n_out_dw,
-            slab_stride_dw,
-            row_dw,
-            ldc_dw,
-            stream,
-            split_k,
-            out_dtype,
-            strided,
-        )
-
-    launch.compile_hints.update(exe.compile_hints)
-    return launch
-
-
-@functools.cache
-def _fused_splitk_workspace(
-    device: torch.device,
-    stream_id: int,
-    split_k: int,
-    M: int,
-    N: int,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    # Every split stores its whole partial before arriving, so this needs no
-    # initialization and is shared with captures. Never evicted: a captured
-    # graph may point at it.
-    del stream_id
-    with persistent_alloc(device):
-        return torch.empty((split_k, M, N), dtype=dtype, device=device)
-
-
-@capture_scoped_cache
-def _fused_splitk_semaphore(
-    device: torch.device, stream_id: int, num_tiles: int
-) -> torch.Tensor:
-    # Safe to reuse: launches on a stream are ordered and each tile's last
-    # arrival hands its counter back zeroed.
-    del stream_id
-    with persistent_alloc(device):
-        return torch.zeros((num_tiles,), dtype=torch.int32, device=device)
-
-
+@functools.lru_cache(maxsize=1024)
 def _fused_splitk_buffers(
     device: torch.device,
     stream_id: int,
@@ -206,10 +72,10 @@ def _fused_splitk_buffers(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Stream-private partials (BF16 for the coarse small-M path, FP32 for 1x32
     row scales) and per-output-tile arrival counters."""
-    return (
-        _fused_splitk_workspace(device, stream_id, split_k, M, N, dtype),
-        _fused_splitk_semaphore(device, stream_id, num_tiles),
-    )
+    del stream_id
+    workspace = torch.empty((split_k, M, N), dtype=dtype, device=device)
+    semaphore = torch.zeros((num_tiles,), dtype=torch.int32, device=device)
+    return workspace, semaphore
 
 
 def flydsl_mxscale_preshuffle_gemm(
@@ -246,7 +112,7 @@ def flydsl_mxscale_preshuffle_gemm(
         SCALE_BLOCKS_B,
         SCALE_LAYOUTS,
     )
-    from .kernels.tensor_shim import ptr_arg
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
 
     # Logical K: fp4 A packs 2 codes/byte (A last dim = K//2); fp6/fp8 A = 1 byte/code.
     if a_dtype not in ("fp4", "fp6", "fp8"):
@@ -343,12 +209,6 @@ def flydsl_mxscale_preshuffle_gemm(
     splitk_fused = splitk_fused or fused_f32
 
     st = stream if stream is not None else torch.cuda.current_stream()
-    # Launches take an fx.Stream; the compile-only stand-in's handle is 0. A
-    # caller may also pass an fx.Stream or a raw handle, as before.
-    if isinstance(st, fx.Stream):
-        st_arg = st
-    else:
-        st_arg = fx.Stream(getattr(st, "cuda_stream", st))
 
     if split_k > 1:
         # split-K legality (same constraints the tuner enforces in fits_shape):
@@ -386,6 +246,7 @@ def flydsl_mxscale_preshuffle_gemm(
     )
     multi_row = int(tile_m) == 16 and M > 1
     layouts = (a_scale_layout, b_scale_layout)  # launch_gemm's last Constexprs
+    gemm_exe = _gemm_exe(splitk_fused)
     # launch_gemm's Constexpr tail but fused_split_k, which each launch appends.
     spec = (*cfg, multi_row, *layouts)
     if prefetch is True:
@@ -415,10 +276,8 @@ def flydsl_mxscale_preshuffle_gemm(
     out_ptr = ptr_arg(Out)
 
     if split_k == 1:
-        constexprs = (*spec, False, *pf_tail)
-        _GEMM_AOT_CACHE.launch(
-            (constexprs, A.device),
-            lambda: _bound_gemm_exe(False, constexprs),
+        _run_compiled(
+            gemm_exe,
             out_ptr,
             a_ptr,
             b_ptr,
@@ -426,7 +285,11 @@ def flydsl_mxscale_preshuffle_gemm(
             b_scale_ptr,
             M,
             N,
-            st_arg,
+            st,
+            *spec,
+            False,  # fused_split_k
+            *pf_tail,
+            specialization_key=(*spec, False, *pf_tail),
         )
         return Out
 
@@ -444,22 +307,22 @@ def flydsl_mxscale_preshuffle_gemm(
                     torch.float32 if fused_f32 else torch.bfloat16,
                 )
         else:
-            # Compile-only/AOT uses a stream stand-in and CPU/Fake tensors:
-            # nothing launches, so skip the HIP pool and capture lookups.
-            workspace = torch.empty(
-                (split_k, M, N),
-                dtype=torch.float32 if fused_f32 else torch.bfloat16,
-                device=A.device,
+            # Compile-only/AOT uses an fx.Stream placeholder and CPU/Fake tensors.
+            workspace, semaphore = _fused_splitk_buffers(
+                A.device,
+                0,
+                split_k,
+                M,
+                N,
+                num_tiles,
+                torch.float32 if fused_f32 else torch.bfloat16,
             )
-            semaphore = torch.zeros((num_tiles,), dtype=torch.int32, device=A.device)
 
         if l2_reduce is None:
             l2_reduce = -(-num_tiles // 8) * split_k <= _GFX950_CUS_PER_XCD
         fused_tail = (depth, bool(b_nt), True) if fused_f32 and l2_reduce else pf_tail
-        constexprs = (*spec, fused_f32, *fused_tail)
-        _GEMM_FUSED_AOT_CACHE.launch(
-            (constexprs, A.device),
-            lambda: _bound_gemm_exe(True, constexprs),
+        _run_compiled(
+            gemm_exe,
             ptr_arg(workspace),
             a_ptr,
             b_ptr,
@@ -469,7 +332,11 @@ def flydsl_mxscale_preshuffle_gemm(
             ptr_arg(semaphore),
             M,
             N,
-            st_arg,
+            st,
+            *spec,
+            fused_f32,  # fused_split_k
+            *fused_tail,
+            specialization_key=(*spec, fused_f32, *fused_tail),
         )
         return Out
 
@@ -478,10 +345,8 @@ def flydsl_mxscale_preshuffle_gemm(
     if isinstance(st, torch.cuda.Stream):
         tmp.record_stream(st)
     tmp_ptr = ptr_arg(tmp)
-    constexprs = (*spec, False, *pf_tail)
-    _GEMM_AOT_CACHE.launch(
-        (constexprs, A.device),
-        lambda: _bound_gemm_exe(False, constexprs),
+    _run_compiled(
+        gemm_exe,
         tmp_ptr,
         a_ptr,
         b_ptr,
@@ -489,18 +354,22 @@ def flydsl_mxscale_preshuffle_gemm(
         b_scale_ptr,
         M,
         N,
-        st_arg,
+        st,
+        *spec,
+        False,  # fused_split_k
+        *pf_tail,
+        specialization_key=(*spec, False, *pf_tail),
     )
-    _REDUCE_AOT_CACHE.launch(
-        (split_k, out_dtype, False, A.device),
-        lambda: _bound_reduce_exe(split_k, out_dtype, False),
+    _run_compiled(
+        _reduce_exe(),
         tmp_ptr,
         out_ptr,
         (M * N) // 2,  # n_out_dw (2 out elems per dword)
         M * N,  # slab_stride_dw (fp32: 1 dword/elem)
-        N // 2,  # row_dw
-        N // 2,  # ldc_dw (contiguous Out)
-        st_arg,
+        st,
+        split_k,
+        out_dtype,
+        specialization_key=(split_k, out_dtype),
     )
     return Out
 
